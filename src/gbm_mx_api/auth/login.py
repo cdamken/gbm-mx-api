@@ -58,9 +58,7 @@ def detect_geo(timeout: float = 5.0) -> tuple[float, float]:
     return DEFAULT_LATITUDE, DEFAULT_LONGITUDE
 
 
-def _resolve_geo(
-    latitude: float | None, longitude: float | None
-) -> tuple[float, float]:
+def _resolve_geo(latitude: float | None, longitude: float | None) -> tuple[float, float]:
     """Fill in missing coordinates from detect_geo().
 
     `... or ...` would treat 0.0 (the equator / Greenwich meridian) as
@@ -169,20 +167,21 @@ def complete_mfa(
                 },
             )
     except ApiError as e:
-        # GBM returns 422 NotAuthorizedException when the TOTP code is
-        # wrong or expired. The body shape varies (sometimes a dict with
-        # `id: "NotAuthorizedException"`, sometimes empty, sometimes a
-        # bare string). Since this is the `/challenge` endpoint and the
-        # ONLY thing it does is validate the TOTP, any 422 here MUST be
-        # an MFA-validation failure — promote to AuthError unconditionally.
+        # The `/challenge` endpoint's only job is to validate the TOTP, so any
+        # 422 here is an MFA-validation failure — promote to AuthError. But do
+        # NOT flatten every 422 to a single generic string: GBM returns a
+        # structured body such as
+        #   {"id": "CodeMismatchException",
+        #    "message": "El código que ingresaste es incorrecto."}
+        # and the id/message distinguish a wrong code from an expired challenge
+        # or a rate-limit. Surface GBM's REAL message and keep the raw body
+        # (with `id`) on the error so callers can branch on it instead of
+        # guessing from the text. `_auth_error_message` already prefers the
+        # body's own `message`, with an id-based fallback for the rare case
+        # GBM omits it.
         if e.status_code == 422 or _looks_like_auth_failure(e):
-            msg = (
-                _auth_error_message(e)
-                if _looks_like_auth_failure(e)
-                else ("TOTP inválido o expirado — intenta de nuevo.")
-            )
             raise AuthError(
-                msg,
+                _auth_error_message(e),
                 status_code=e.status_code,
                 body=e.body,
                 request_id=e.request_id,
@@ -253,6 +252,18 @@ def login(
 # a generic API failure dialog.
 _AUTH_FAILURE_IDS = frozenset({"NotAuthorizedException", "InvalidParameterException"})
 
+# Human-friendly fallbacks for the rare case GBM returns a known error `id`
+# but no `message`. GBM normally includes its own Spanish `message`, which
+# takes precedence; this map only fills the gap. Observed on the /challenge
+# endpoint: CodeMismatchException (code 203) for a wrong/expired TOTP.
+_AUTH_ERROR_BY_ID = {
+    "CodeMismatchException": "El código que ingresaste es incorrecto o expiró.",
+    "ExpiredCodeException": "El código expiró; genera uno nuevo e intenta de nuevo.",
+    "NotAuthorizedException": "GBM rechazó las credenciales o el código.",
+    "LimitExceededException": "Demasiados intentos; espera unos minutos antes de reintentar.",
+    "TooManyRequestsException": "Demasiados intentos; espera unos minutos antes de reintentar.",
+}
+
 
 def _looks_like_auth_failure(error: ApiError) -> bool:
     """True if an ApiError from auth.gbm.com is really an auth failure.
@@ -266,11 +277,20 @@ def _looks_like_auth_failure(error: ApiError) -> bool:
 
 
 def _auth_error_message(error: ApiError) -> str:
-    """Best human-friendly message we can pull from a GBM auth error body."""
+    """Best human-friendly message we can pull from a GBM auth error body.
+
+    Preference order: GBM's own ``message`` (user-facing Spanish), then a
+    fallback keyed on the error ``id``, then a generic string.
+    """
     if isinstance(error.body, dict):
         msg = error.body.get("message")
         if isinstance(msg, str) and msg.strip():
             return msg
+        err_id = error.body.get("id")
+        if isinstance(err_id, str):
+            by_id = _AUTH_ERROR_BY_ID.get(err_id)
+            if by_id is not None:
+                return by_id
     return "Credentials rejected by GBM."
 
 

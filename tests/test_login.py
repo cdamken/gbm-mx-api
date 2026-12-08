@@ -134,6 +134,43 @@ def test_complete_mfa_returns_session() -> None:
     assert session.access_token == "acc-2"
 
 
+@respx.mock
+def test_complete_mfa_surfaces_gbm_code_mismatch() -> None:
+    """A 422 from /challenge must surface GBM's REAL id and message, not a
+    generic 'invalid TOTP' string, so callers can tell a wrong code apart
+    from an expired challenge or a rate-limit."""
+    respx.post(CHALLENGE_URL).mock(
+        return_value=httpx.Response(
+            422,
+            json={
+                "authorizedUserDevice": False,
+                "authorizedUserDeviceHistory": False,
+                "code": 203,
+                "id": "CodeMismatchException",
+                "message": "El código que ingresaste es incorrecto.",
+            },
+        )
+    )
+    challenge = MfaRequired(
+        challenge_type="SOFTWARE_TOKEN_MFA",
+        session="s",
+        user="u",
+    )
+    with pytest.raises(AuthError) as ei:
+        complete_mfa(
+            challenge,
+            "123456",
+            latitude=19.4326,
+            longitude=-99.1332,
+        )
+    # GBM's own message, not a hardcoded generic string.
+    assert str(ei.value).startswith("El código que ingresaste es incorrecto.")
+    assert ei.value.status_code == 422
+    # Raw body preserved so callers can branch on the structured id.
+    assert isinstance(ei.value.body, dict)
+    assert ei.value.body["id"] == "CodeMismatchException"
+
+
 def test_complete_mfa_rejects_bad_code() -> None:
     challenge = MfaRequired(
         challenge_type="SOFTWARE_TOKEN_MFA",
