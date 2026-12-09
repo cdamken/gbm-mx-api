@@ -102,6 +102,14 @@ def start_login(
                 LOGIN_URL,
                 json={"clientid": client_id, "user": email, "password": password},
             )
+    except AuthError as e:
+        # The transport raises a bare AuthError for a 401/403 (e.g. a WAF
+        # block) with no stage and a URL in its message. Tag it so callers
+        # don't mistake a block at the login step for an MFA failure, and can
+        # show a fixed message instead of leaking the raw URL.
+        if e.stage is None:
+            e.stage = "blocked"
+        raise
     except ApiError as e:
         # GBM returns HTTP 422 NotAuthorizedException for bad credentials,
         # not the conventional 401. Reclassify so callers (and the
@@ -173,21 +181,21 @@ def complete_mfa(
         # wait instead of re-prompting for a code that will also be rejected.
         raise
     except ApiError as e:
-        # Every failure of the `/challenge` endpoint is an MFA-stage failure:
-        # its only job is to validate the TOTP. Tag the error with
-        # ``stage="mfa"`` so the caller never confuses it with a credentials
-        # error (which fails earlier, in ``start_login``), regardless of the
-        # status code or id GBM returns (422 CodeMismatch, an empty body, a
-        # bare NotAuthorizedException, a 401/403 block, …). Surface GBM's REAL
-        # message and keep the raw body (with `id`) so the caller can refine
-        # the UI without guessing from the text.
-        raise AuthError(
-            _auth_error_message(e),
-            status_code=e.status_code,
-            body=e.body,
-            request_id=e.request_id,
-            stage="mfa",
-        ) from e
+        # Tag as an MFA-stage failure ONLY the statuses that actually mean the
+        # challenge itself rejected us: 422 (wrong/expired code, bad body),
+        # 401/403 (block). A 5xx or an unexpected 4xx is GBM being broken, not
+        # a wrong code — let it propagate as the original ApiError so the caller
+        # reports a service error instead of telling the user to re-enter a
+        # code (which would burn another TOTP against a dead backend).
+        if e.status_code in (401, 403, 422):
+            raise AuthError(
+                _auth_error_message(e),
+                status_code=e.status_code,
+                body=e.body,
+                request_id=e.request_id,
+                stage="mfa",
+            ) from e
+        raise
 
     if not isinstance(body, dict) or "accessToken" not in body:
         raise AuthError(
