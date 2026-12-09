@@ -164,11 +164,58 @@ def test_complete_mfa_surfaces_gbm_code_mismatch() -> None:
             longitude=-99.1332,
         )
     # GBM's own message, not a hardcoded generic string.
-    assert str(ei.value).startswith("El código que ingresaste es incorrecto.")
+    assert ei.value.detail == "El código que ingresaste es incorrecto."
     assert ei.value.status_code == 422
+    # Tagged as an MFA-stage failure so the caller never treats it as a
+    # credentials error.
+    assert ei.value.stage == "mfa"
     # Raw body preserved so callers can branch on the structured id.
     assert isinstance(ei.value.body, dict)
     assert ei.value.body["id"] == "CodeMismatchException"
+
+
+@respx.mock
+def test_complete_mfa_empty_body_is_mfa_stage() -> None:
+    """A 422 with no usable body must still be tagged stage='mfa' and must NOT
+    produce a credentials-flavored message."""
+    respx.post(CHALLENGE_URL).mock(return_value=httpx.Response(422))
+    challenge = MfaRequired(challenge_type="SOFTWARE_TOKEN_MFA", session="s", user="u")
+    with pytest.raises(AuthError) as ei:
+        complete_mfa(challenge, "123456", latitude=19.4326, longitude=-99.1332)
+    assert ei.value.stage == "mfa"
+    assert "credential" not in ei.value.detail.lower()
+
+
+@respx.mock
+def test_complete_mfa_not_authorized_is_mfa_stage() -> None:
+    """GBM sometimes answers a bad TOTP with NotAuthorizedException; it must be
+    classified by stage (mfa), not mistaken for a credentials failure."""
+    respx.post(CHALLENGE_URL).mock(
+        return_value=httpx.Response(
+            422,
+            json={"id": "NotAuthorizedException", "message": "Invalid session."},
+        )
+    )
+    challenge = MfaRequired(challenge_type="SOFTWARE_TOKEN_MFA", session="s", user="u")
+    with pytest.raises(AuthError) as ei:
+        complete_mfa(challenge, "123456", latitude=19.4326, longitude=-99.1332)
+    assert ei.value.stage == "mfa"
+    assert ei.value.body["id"] == "NotAuthorizedException"
+
+
+@respx.mock
+def test_start_login_422_tags_credentials_stage() -> None:
+    """A credentials rejection must carry stage='credentials' so callers can
+    tell it apart from an MFA failure."""
+    respx.post(LOGIN_URL).mock(
+        return_value=httpx.Response(
+            422,
+            json={"id": "NotAuthorizedException", "message": "Usuario o contraseña."},
+        )
+    )
+    with pytest.raises(AuthError) as ei:
+        start_login("carlos@example.com", "bad", latitude=19.4326, longitude=-99.1332)
+    assert ei.value.stage == "credentials"
 
 
 def test_complete_mfa_rejects_bad_code() -> None:
