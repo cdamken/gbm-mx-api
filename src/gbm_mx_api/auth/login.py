@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from gbm_mx_api.auth.session import Session
-from gbm_mx_api.errors import ApiError, AuthError, MfaRequired
+from gbm_mx_api.errors import ApiError, AuthError, MfaRequired, RateLimited
 from gbm_mx_api.transport.http import HttpClient
 
 # Public client id of the GBM web app. Not secret — visible in
@@ -58,9 +58,7 @@ def detect_geo(timeout: float = 5.0) -> tuple[float, float]:
     return DEFAULT_LATITUDE, DEFAULT_LONGITUDE
 
 
-def _resolve_geo(
-    latitude: float | None, longitude: float | None
-) -> tuple[float, float]:
+def _resolve_geo(latitude: float | None, longitude: float | None) -> tuple[float, float]:
     """Fill in missing coordinates from detect_geo().
 
     `... or ...` would treat 0.0 (the equator / Greenwich meridian) as
@@ -104,6 +102,14 @@ def start_login(
                 LOGIN_URL,
                 json={"clientid": client_id, "user": email, "password": password},
             )
+    except AuthError as e:
+        # The transport raises a bare AuthError for a 401/403 (e.g. a WAF
+        # block) with no stage and a URL in its message. Tag it so callers
+        # don't mistake a block at the login step for an MFA failure, and can
+        # show a fixed message instead of leaking the raw URL.
+        if e.stage is None:
+            e.stage = "blocked"
+        raise
     except ApiError as e:
         # GBM returns HTTP 422 NotAuthorizedException for bad credentials,
         # not the conventional 401. Reclassify so callers (and the
@@ -115,6 +121,7 @@ def start_login(
                 status_code=e.status_code,
                 body=e.body,
                 request_id=e.request_id,
+                stage="credentials",
             ) from e
         raise
 
@@ -168,24 +175,25 @@ def complete_mfa(
                     "challengeType": challenge.challenge_type,
                 },
             )
+    except RateLimited:
+        # GBM throttled the challenge (HTTP 429). This is NOT a wrong code —
+        # let it propagate as RateLimited so the caller can tell the user to
+        # wait instead of re-prompting for a code that will also be rejected.
+        raise
     except ApiError as e:
-        # GBM returns 422 NotAuthorizedException when the TOTP code is
-        # wrong or expired. The body shape varies (sometimes a dict with
-        # `id: "NotAuthorizedException"`, sometimes empty, sometimes a
-        # bare string). Since this is the `/challenge` endpoint and the
-        # ONLY thing it does is validate the TOTP, any 422 here MUST be
-        # an MFA-validation failure — promote to AuthError unconditionally.
-        if e.status_code == 422 or _looks_like_auth_failure(e):
-            msg = (
-                _auth_error_message(e)
-                if _looks_like_auth_failure(e)
-                else ("TOTP inválido o expirado — intenta de nuevo.")
-            )
+        # Tag as an MFA-stage failure ONLY the statuses that actually mean the
+        # challenge itself rejected us: 422 (wrong/expired code, bad body),
+        # 401/403 (block). A 5xx or an unexpected 4xx is GBM being broken, not
+        # a wrong code — let it propagate as the original ApiError so the caller
+        # reports a service error instead of telling the user to re-enter a
+        # code (which would burn another TOTP against a dead backend).
+        if e.status_code in (401, 403, 422):
             raise AuthError(
-                msg,
+                _auth_error_message(e),
                 status_code=e.status_code,
                 body=e.body,
                 request_id=e.request_id,
+                stage="mfa",
             ) from e
         raise
 
@@ -253,6 +261,23 @@ def login(
 # a generic API failure dialog.
 _AUTH_FAILURE_IDS = frozenset({"NotAuthorizedException", "InvalidParameterException"})
 
+# Human-friendly fallbacks for the rare case GBM returns a known error `id`
+# but no `message`. GBM normally includes its own Spanish `message`, which
+# takes precedence; this map only fills the gap.
+#
+# OBSERVED in the wild: only `CodeMismatchException` (code 203, wrong/expired
+# TOTP). The other ids are ASSUMED — they follow Cognito's conventional names
+# and GBM fronts a Cognito pool, but we have not captured them from GBM itself.
+# They are safe as a best-effort message; do not treat their presence here as
+# proof GBM emits them.
+_AUTH_ERROR_BY_ID = {
+    "CodeMismatchException": "El código que ingresaste es incorrecto o expiró.",
+    "ExpiredCodeException": "El código expiró; genera uno nuevo e intenta de nuevo.",
+    "NotAuthorizedException": "GBM rechazó las credenciales o el código.",
+    "LimitExceededException": "Demasiados intentos; espera unos minutos antes de reintentar.",
+    "TooManyRequestsException": "Demasiados intentos; espera unos minutos antes de reintentar.",
+}
+
 
 def _looks_like_auth_failure(error: ApiError) -> bool:
     """True if an ApiError from auth.gbm.com is really an auth failure.
@@ -266,12 +291,23 @@ def _looks_like_auth_failure(error: ApiError) -> bool:
 
 
 def _auth_error_message(error: ApiError) -> str:
-    """Best human-friendly message we can pull from a GBM auth error body."""
+    """Best human-friendly message we can pull from a GBM auth error body.
+
+    Preference order: GBM's own ``message`` (user-facing Spanish), then a
+    fallback keyed on the error ``id``, then a generic string.
+    """
     if isinstance(error.body, dict):
         msg = error.body.get("message")
         if isinstance(msg, str) and msg.strip():
             return msg
-    return "Credentials rejected by GBM."
+        err_id = error.body.get("id")
+        if isinstance(err_id, str):
+            by_id = _AUTH_ERROR_BY_ID.get(err_id)
+            if by_id is not None:
+                return by_id
+    # Neutral final fallback: this helper serves both the credentials and the
+    # MFA stage, so it must not assert which one failed.
+    return "GBM rechazó la solicitud."
 
 
 def _session_from_response(
