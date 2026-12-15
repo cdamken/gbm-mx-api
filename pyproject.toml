@@ -2,9 +2,12 @@
 requires = ["hatchling>=1.18"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "src/gbm_mx_api/_version.py"
+
 [project]
 name = "gbm-mx-api"
-version = "0.3.1"
+dynamic = ["version"]
 description = "Unofficial Python client for the GBM+ Mexican brokerage internal API."
 readme = "README.md"
 license = { text = "BUSL-1.1" }

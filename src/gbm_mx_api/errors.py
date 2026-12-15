@@ -46,9 +46,38 @@ class ApiError(GbmError):
         base = super().__str__()
         return f"{base} (HTTP {self.status_code})"
 
+    @property
+    def detail(self) -> str:
+        """The human-facing message WITHOUT the ``(HTTP nnn)`` suffix.
+
+        ``str(self)`` appends the status code for logs; a UI that shows the
+        reason to a user wants just the message.
+        """
+        return str(self.args[0]) if self.args else ""
+
 
 class AuthError(ApiError):
-    """Authentication failed (wrong credentials, expired token, etc.)."""
+    """Authentication failed (wrong credentials, expired token, etc.).
+
+    ``stage`` records WHERE in the login flow the failure happened, so callers
+    never have to guess from the error id or message text:
+
+    * ``"credentials"`` — the email/password step (``start_login``).
+    * ``"mfa"`` — the TOTP challenge step (``complete_mfa``).
+    * ``None`` — unknown / not set by the raising site.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        body: Any = None,
+        request_id: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, body=body, request_id=request_id)
+        self.stage = stage
 
 
 class MfaRequired(GbmError):
